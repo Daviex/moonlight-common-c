@@ -21,12 +21,29 @@ int main(void) {
           currentGamepadSensorState[3][LI_MOTION_TYPE_ACCEL - 1].z == 3.0f, "events land in their own slots");
     check(currentGamepadSensorState[2][MAX_MOTION_EVENTS - 1].x == 0.0f, "the neighbouring controller's state is untouched");
 
-    // Controller numbers are 0..15; a negative one survived the signed modulus and indexed before the table.
-    check(LiSendMultiControllerEvent(-1, 1, 0, 0, 0, 0, 0, 0, 0) == -3, "controller -1 is rejected");
-    check(LiSendMultiControllerEvent(-16, 1, 0, 0, 0, 0, 0, 0, 0) == -3, "controller -16 is rejected");
-    check(LiSendMultiControllerEvent(-32768, 1, 0, 0, 0, 0, 0, 0, 0) == -3, "controller -32768 is rejected");
-    check(LiSendMultiControllerEvent(0, 1, 0x1000, 0, 0, 0, 0, 0, 0) == 0, "controller 0 is queued");
-    check(LiSendMultiControllerEvent(15, 0x8000, 0, 0, 0, 0, 0, 0, 0) == 0, "controller 15 is queued");
+    // The upstream API now takes uint8_t, avoiding the old signed-modulo
+    // underflow. Cover its full domain, including values a negative caller
+    // would convert to, against both hosts' supported controller ranges.
+    for (unsigned sunshine = 0; sunshine < 2; ++sunshine) {
+        const unsigned controllerCount = sunshine ? MAX_GAMEPADS : 4;
+        const uint16_t expectedMask = sunshine ? UINT16_MAX : 0xF;
+        int errors = 0;
+        AppVersionQuad[3] = sunshine ? -1 : 0;
+        for (unsigned controller = 0; controller <= UINT8_MAX; ++controller) {
+            const unsigned slot = controller % controllerCount;
+            int result = LiSendMultiControllerEvent((uint8_t)controller, UINT16_MAX,
+                                                    0, 0, 0, (short)controller, 0, 0, 0);
+            PPACKET_HOLDER holder = currentQueuedControllerPacket[slot];
+            errors += result != 0 || holder == NULL;
+            if (holder != NULL) {
+                errors += holder->packet.multiController.controllerNumber != LE16(slot);
+                errors += (uint16_t)holder->packet.multiController.activeGamepadMask != LE16(expectedMask);
+                errors += holder->packet.multiController.leftStickX != LE16(controller);
+            }
+        }
+        check(errors == 0, sunshine ? "all uint8 controller numbers map safely to Sunshine slots and mask"
+                                   : "all uint8 controller numbers map safely to GFE slots and mask");
+    }
 
     AppVersionQuad[3] = -1; // Sunshine carries the high half of the button word.
     const int clicks = LEFT_PAD_CLICK_FLAG | RIGHT_TRIGGER_CLICK_FLAG;
