@@ -92,6 +92,10 @@ target_compile_definitions(moonlight-common-c PRIVATE HAS_SOCKLEN_T)
 if (BUILD_ABI_REGRESSION_TESTS)
   enable_testing()
 
+  add_executable(test_video_formats tests/test_video_formats.c src/VideoFormats.c)
+  target_include_directories(test_video_formats PRIVATE src)
+  add_test(NAME video_formats COMMAND test_video_formats)
+
   add_executable(test_video_merge tests/test_video_merge.c)
   target_compile_definitions(test_video_merge PRIVATE $<TARGET_PROPERTY:moonlight-common-c,COMPILE_DEFINITIONS>)
   target_include_directories(test_video_merge PRIVATE $<TARGET_PROPERTY:moonlight-common-c,INCLUDE_DIRECTORIES>)

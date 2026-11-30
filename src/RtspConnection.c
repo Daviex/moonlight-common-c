@@ -1,5 +1,6 @@
 #include "Limelight-internal.h"
 #include "Rtsp.h"
+#include "VideoFormats.h"
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
@@ -939,13 +940,13 @@ const char* LiGetHostPyroWaveBitstreamId(void) {
 
 bool parseSdpAttributeToUInt(const char* payload, const char* name, uint32_t* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
@@ -958,13 +959,13 @@ bool parseSdpAttributeToUInt(const char* payload, const char* name, uint32_t* va
 
 bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
@@ -1128,51 +1129,16 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         parseSdpAttributeToToken(response.payload, "x-ss-pyrowave.bitstream",
                                  hostPyroWaveBitstreamId, sizeof(hostPyroWaveBitstreamId));
 
-        // Amaterasu probes the extension for each launch. Its SDP advertises
-        // a bitstream revision only when this ticket can use PyroWave.
-        // Older Sunshine hosts may omit it, so retain their capability rule.
-        const bool launchScopedOffer = strstr(response.payload, "\r\ns=Amaterasu\r\n") != NULL;
-        const bool wantsPyroWave = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_PYROWAVE) != 0;
-        const bool offeredPyroWave = (serverInfo->serverCodecModeSupport & SCM_PYROWAVE) &&
-            (!launchScopedOffer || strcmp(hostPyroWaveBitstreamId, PYROWAVE_BITSTREAM_ID) == 0);
-        const bool pyrowaveFallback = wantsPyroWave && launchScopedOffer && !offeredPyroWave;
-        bool offeredAv1 = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response.payload, "AV1/90000");
-        bool offeredHevc = (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) && strstr(response.payload, "sprop-parameter-sets=AAAAAU");
-        if (pyrowaveFallback) {
-            pyrowaveVersionFallback = hostPyroWaveBitstreamId[0] != '\0' &&
-                strcmp(hostPyroWaveBitstreamId, PYROWAVE_BITSTREAM_ID) != 0;
-            Limelog("PyroWave unavailable for this launch; negotiating a standard video codec\n");
-            // The launch's HDR mode was chosen using this same client mask.
-            // Only negotiate an HDR-capable substitute for an HDR launch.
-            if (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_10BIT) {
-                offeredAv1 = offeredAv1 &&
-                    (((serverInfo->serverCodecModeSupport & SCM_AV1_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10)) ||
-                     ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)));
-                offeredHevc = offeredHevc &&
-                    (((serverInfo->serverCodecModeSupport & SCM_HEVC_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10)) ||
-                     ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT10_444)));
-                if (!offeredAv1 && !offeredHevc) {
-                    Limelog("No compatible 10-bit codec in the launch offer\n");
-                    freeMessage(&response);
-                    ret = 406;
-                    goto Exit;
-                }
-            }
+        NegotiatedVideoFormat = chooseVideoFormat(StreamConfig.supportedVideoFormats,
+                                                 serverInfo->serverCodecModeSupport, response.payload,
+                                                 hostPyroWaveBitstreamId, &pyrowaveVersionFallback);
+        if (NegotiatedVideoFormat == 0) {
+            Limelog("No mutually supported video codec found in RTSP DESCRIBE response\n");
+            freeMessage(&response);
+            ret = 406;
+            goto Exit;
         }
-        if (wantsPyroWave && offeredPyroWave) {
-            if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE_HDR10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE_HDR10_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE_HDR10_444;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE_HDR10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE_HDR10)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE_HDR10;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_PYROWAVE_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_PYROWAVE_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_PYROWAVE;
-            }
-
+        if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_PYROWAVE) {
             if (hostPyroWaveBitstreamId[0] == '\0') {
                 Limelog("PyroWave host did not advertise its bitstream revision (expected %s)\n", PYROWAVE_BITSTREAM_ID);
             }
@@ -1181,52 +1147,10 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
                         hostPyroWaveBitstreamId, PYROWAVE_BITSTREAM_ID);
             }
         }
-        else if (offeredAv1) {
-            if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH10_444;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_AV1_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN10;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH8_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH8_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN8;
-            }
-        }
-        else if (offeredHevc) {
-            // The RTSP DESCRIBE reply will contain a collection of SDP media attributes that
-            // describe the various supported video stream formats and include the SPS, PPS,
-            // and VPS (if applicable). We will use this information to determine whether the
-            // server can support HEVC. For some reason, they still set the MIME type of the HEVC
-            // format to H264, so we can't just look for the HEVC MIME type. What we'll do instead is
-            // look for the base 64 encoded VPS NALU prefix that is unique to the HEVC bitstream.
-            if ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT10_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT10_444;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_HEVC_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265_MAIN10;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT8_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT8_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265;
-            }
-        }
-        else {
-            if ((serverInfo->serverCodecModeSupport & SCM_H264_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H264_HIGH8_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H264_HIGH8_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H264;
-            }
 
-            // Dimensions over 4096 are only supported with HEVC on NVENC
-            if (StreamConfig.width > 4096 || StreamConfig.height > 4096) {
-                Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\n");
-            }
+        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
+                (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
+            Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail!\n");
         }
 
         // Look for the SDP attribute that indicates we're dealing with a server that supports RFI
